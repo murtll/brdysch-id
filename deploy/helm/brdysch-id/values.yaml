@@ -1,0 +1,91 @@
+nameOverride: ""
+fullnameOverride: ""
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+server:
+  replicas: 1
+  image:
+    repository: ghcr.io/murtll/brdysch-id-server
+    tag: ""
+    pullPolicy: IfNotPresent
+  cookieSecure: true
+  cookieDomain: ".brdysch.online"
+  sessionTtlDays: 30
+  extraEnv: []
+  extraEnvFrom: []
+  podAnnotations: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+client:
+  replicas: 1
+  image:
+    repository: ghcr.io/murtll/brdysch-id-client
+    tag: ""
+    pullPolicy: IfNotPresent
+  serverUrl: ""
+  podAnnotations: {}
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+database:
+  existingSecret: ""
+  existingSecretKey: DATABASE_URL
+  url: ""
+  host: postgresql.postgres.svc.cluster.local
+  port: 5432
+  name: brdysch_id
+  user: brdysch_id
+  password: ""
+  passwordSecret: ""
+  passwordKey: password
+  sslMode: ""
+
+ingress:
+  enabled: true
+  className: traefik
+  host: id.brdysch.online
+  clusterIssuer: letsencrypt
+  annotations: {}
+  tls:
+    enabled: true
+    secretName: ""

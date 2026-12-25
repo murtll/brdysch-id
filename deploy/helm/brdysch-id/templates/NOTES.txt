@@ -1,0 +1,4 @@
+brdysch-id is deployed at {{ if .Values.ingress.enabled }}https://{{ .Values.ingress.host }}{{ else }}<cluster-internal service>{{ end }}
+
+Server: {{ include "brdysch-id.serverName" . }}:3000
+Client: {{ include "brdysch-id.clientName" . }}:80
