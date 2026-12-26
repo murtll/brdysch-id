@@ -115,6 +115,16 @@ export function clearSessionCookie(reply: FastifyReply): void {
   reply.clearCookie(SESSION_COOKIE, cookieOptions());
 }
 
+export function bearerToken(request: FastifyRequest): string | null {
+  const auth = request.headers.authorization;
+  if (typeof auth === "string") {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match?.[1]) return match[1].trim();
+  }
+  const headerToken = request.headers["x-session-token"];
+  return typeof headerToken === "string" && headerToken.trim() !== "" ? headerToken.trim() : null;
+}
+
 export function sessionToken(request: FastifyRequest): string | null {
   return request.cookies[SESSION_COOKIE] ?? parseCookie(request.headers.cookie, SESSION_COOKIE);
 }

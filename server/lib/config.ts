@@ -68,6 +68,13 @@ export const config = {
     clientId: process.env.GOOGLE_CLIENT_ID?.trim() || "",
     clientSecret: process.env.GOOGLE_CLIENT_SECRET?.trim() || "",
     redirectUri: process.env.GOOGLE_REDIRECT_URI?.trim() || "",
+    allowedClientIds: Array.from(
+      new Set(
+        [process.env.GOOGLE_CLIENT_ID?.trim() || "", ...readCsv("GOOGLE_ALLOWED_CLIENT_IDS")].filter(
+          (v) => v !== "",
+        ),
+      ),
+    ),
   },
   cookieSecure: readBool("COOKIE_SECURE", nodeEnv === "production"),
   cookieDomain: process.env.COOKIE_DOMAIN?.trim() || "",

@@ -23,3 +23,5 @@ export const BatchUsersBody = Type.Object({
   ids: Type.Array(Type.String({ minLength: 1 }), { maxItems: 500 }),
 });
 export const EmailLookupBody = Type.Object({ email: EMAIL });
+
+export const GoogleTokenBody = Type.Object({ idToken: Type.String({ minLength: 1, maxLength: 8192 }) });

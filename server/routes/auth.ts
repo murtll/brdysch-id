@@ -1,10 +1,11 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { timingSafeEqual } from "node:crypto";
 import {
   OAUTH_STATE_TTL_MS,
   buildAuthUrl,
   createOAuthState,
   exchangeGoogleCode,
+  googleAllowedClientIds,
   googleConfig,
   safeNextPath,
   verifyGoogleIdToken,
@@ -12,11 +13,13 @@ import {
 } from "../auth/google";
 import { MIN_PASSWORD_LENGTH, hashPassword, verifyPassword } from "../auth/password";
 import {
+  bearerToken,
   clearSessionCookie,
   createSession,
   destroySession,
   parseCookie,
   requireUser,
+  resolveSession,
   sessionToken,
   setSessionCookie,
 } from "../auth/session";
@@ -28,7 +31,13 @@ import { newId } from "../lib/ids";
 import { authRateLimiter, createRateLimiter } from "../lib/rateLimit";
 import { signInWithGoogle } from "../services/oauth";
 import { confirmEmail, requestVerificationResend, sendVerificationCode } from "../services/verification";
-import { LoginBody, RegisterBody, ResendVerificationBody, VerifyEmailBody } from "./schemas";
+import {
+  GoogleTokenBody,
+  LoginBody,
+  RegisterBody,
+  ResendVerificationBody,
+  VerifyEmailBody,
+} from "./schemas";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -94,84 +103,99 @@ function redirectUriFor(request: { headers: Record<string, unknown> }): string |
   return origin === null ? null : `${origin}/api/auth/google/callback`;
 }
 
+async function registerUser(request: FastifyRequest) {
+  const email = validateEmail(requireString(request.body, "email"));
+  const name = requireString(request.body, "name").trim();
+  if (name.length < 1 || name.length > 60) {
+    throw new ApiError("validation_error", "Name must be 1 to 60 characters");
+  }
+  const password = requireString(request.body, "password");
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new ApiError("validation_error", `Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
+  }
+
+  const key = rateKey(email, request.ip);
+  if (await authRateLimiter.isLimited(key)) throw new ApiError("too_many_attempts");
+  if (await findUserByEmail(email)) {
+    await authRateLimiter.recordFailure(key);
+    throw new ApiError("email_taken");
+  }
+
+  const user = await insertUser({
+    id: newId(),
+    email,
+    name,
+    passwordHash: hashPassword(password),
+    createdAt: Date.now(),
+  });
+  try {
+    await sendVerificationCode(user, { requireCooldown: false });
+  } catch (error) {
+    await deleteUser(user.id).catch(() => undefined);
+    throw error;
+  }
+  return user;
+}
+
+async function authenticateWithPassword(request: FastifyRequest) {
+  const email = requireString(request.body, "email").trim().toLowerCase();
+  const password = requireString(request.body, "password");
+  if (email === "" || password === "") throw new ApiError("validation_error", "Email and password are required");
+
+  const key = rateKey(email, request.ip);
+  if (await authRateLimiter.isLimited(key)) throw new ApiError("too_many_attempts");
+  const credential = await findCredentialByEmail(email);
+  if (!credential || !verifyPassword(password, credential.passwordHash)) {
+    await authRateLimiter.recordFailure(key);
+    throw new ApiError("invalid_credentials");
+  }
+  if (credential.emailVerifiedAt === null) throw new ApiError("email_not_verified");
+  await authRateLimiter.reset(key);
+
+  const session = await createSession(credential.user.id, request.headers["user-agent"] ?? null);
+  return { user: credential.user, session };
+}
+
+async function verifyEmailCode(request: FastifyRequest) {
+  const email = validateEmail(requireString(request.body, "email"));
+  const code = requireString(request.body, "code").trim();
+  if (!isVerificationCode(code)) throw new ApiError("verification_invalid");
+
+  const key = rateKey(email, request.ip);
+  if (await verificationRateLimiter.isLimited(key)) throw new ApiError("too_many_attempts");
+  const result = await confirmEmail({ email, code });
+  if (!result.ok) {
+    await verificationRateLimiter.recordFailure(key);
+    throw new ApiError(result.error);
+  }
+  await verificationRateLimiter.reset(key);
+
+  const session = await createSession(result.user.id, request.headers["user-agent"] ?? null);
+  return { user: result.user, session };
+}
+
 export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.get("/config", async () => ({
-    google: googleConfig() !== null,
+    google: googleConfig() !== null || googleAllowedClientIds().length > 0,
     allowedOrigins: config.allowedRedirectOrigins,
     apps: config.apps,
   }));
 
   app.post("/auth/register", { schema: { body: RegisterBody } }, async (request, reply) => {
-    const email = validateEmail(requireString(request.body, "email"));
-    const name = requireString(request.body, "name").trim();
-    if (name.length < 1 || name.length > 60) {
-      throw new ApiError("validation_error", "Name must be 1 to 60 characters");
-    }
-    const password = requireString(request.body, "password");
-    if (password.length < MIN_PASSWORD_LENGTH) {
-      throw new ApiError("validation_error", `Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
-    }
-
-    const key = rateKey(email, request.ip);
-    if (await authRateLimiter.isLimited(key)) throw new ApiError("too_many_attempts");
-    if (await findUserByEmail(email)) {
-      await authRateLimiter.recordFailure(key);
-      throw new ApiError("email_taken");
-    }
-
-    const user = await insertUser({
-      id: newId(),
-      email,
-      name,
-      passwordHash: hashPassword(password),
-      createdAt: Date.now(),
-    });
-    try {
-      await sendVerificationCode(user, { requireCooldown: false });
-    } catch (error) {
-      await deleteUser(user.id).catch(() => undefined);
-      throw error;
-    }
+    const user = await registerUser(request);
     return reply.code(201).send({ user, verificationRequired: true });
   });
 
   app.post("/auth/login", { schema: { body: LoginBody } }, async (request, reply) => {
-    const email = requireString(request.body, "email").trim().toLowerCase();
-    const password = requireString(request.body, "password");
-    if (email === "" || password === "") throw new ApiError("validation_error", "Email and password are required");
-
-    const key = rateKey(email, request.ip);
-    if (await authRateLimiter.isLimited(key)) throw new ApiError("too_many_attempts");
-    const credential = await findCredentialByEmail(email);
-    if (!credential || !verifyPassword(password, credential.passwordHash)) {
-      await authRateLimiter.recordFailure(key);
-      throw new ApiError("invalid_credentials");
-    }
-    if (credential.emailVerifiedAt === null) throw new ApiError("email_not_verified");
-    await authRateLimiter.reset(key);
-
-    const session = await createSession(credential.user.id, request.headers["user-agent"] ?? null);
+    const { user, session } = await authenticateWithPassword(request);
     setSessionCookie(reply, session.token);
-    return reply.send({ user: credential.user });
+    return reply.send({ user });
   });
 
   app.post("/auth/verify-email", { schema: { body: VerifyEmailBody } }, async (request, reply) => {
-    const email = validateEmail(requireString(request.body, "email"));
-    const code = requireString(request.body, "code").trim();
-    if (!isVerificationCode(code)) throw new ApiError("verification_invalid");
-
-    const key = rateKey(email, request.ip);
-    if (await verificationRateLimiter.isLimited(key)) throw new ApiError("too_many_attempts");
-    const result = await confirmEmail({ email, code });
-    if (!result.ok) {
-      await verificationRateLimiter.recordFailure(key);
-      throw new ApiError(result.error);
-    }
-    await verificationRateLimiter.reset(key);
-
-    const session = await createSession(result.user.id, request.headers["user-agent"] ?? null);
+    const { user, session } = await verifyEmailCode(request);
     setSessionCookie(reply, session.token);
-    return reply.send({ user: result.user });
+    return reply.send({ user });
   });
 
   app.post("/auth/resend-verification", { schema: { body: ResendVerificationBody } }, async (request, reply) => {
@@ -191,6 +215,59 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/auth/me", async (request, reply) => ({ user: await requireUser(request, reply) }));
+
+  // Token-based auth endpoints for native mobile clients (no cookies, no browser required).
+  app.post("/auth/token/register", { schema: { body: RegisterBody } }, async (request, reply) => {
+    const user = await registerUser(request);
+    return reply.code(201).send({ user, verificationRequired: true });
+  });
+
+  app.post("/auth/token/login", { schema: { body: LoginBody } }, async (request) => {
+    const { user, session } = await authenticateWithPassword(request);
+    return { user, token: session.token, expiresAt: session.expiresAt };
+  });
+
+  app.post("/auth/token/verify-email", { schema: { body: VerifyEmailBody } }, async (request) => {
+    const { user, session } = await verifyEmailCode(request);
+    return { user, token: session.token, expiresAt: session.expiresAt };
+  });
+
+  app.post("/auth/token/resend-verification", { schema: { body: ResendVerificationBody } }, async (request, reply) => {
+    const email = validateEmail(requireString(request.body, "email"));
+    const key = rateKey(email, request.ip);
+    if (await verificationRateLimiter.isLimited(key)) throw new ApiError("too_many_attempts");
+    await verificationRateLimiter.recordFailure(key);
+    await requestVerificationResend(email);
+    return reply.code(204).send();
+  });
+
+  app.post("/auth/token/google", { schema: { body: GoogleTokenBody } }, async (request) => {
+    const allowedClientIds = googleAllowedClientIds();
+    if (allowedClientIds.length === 0) {
+      throw new ApiError("forbidden", "Google sign-in is not configured");
+    }
+    const { idToken } = request.body as { idToken: string };
+    const claims = await verifyGoogleIdToken(idToken, { clientIds: allowedClientIds, nonce: null });
+    if (!claims) throw new ApiError("invalid_credentials", "Invalid Google ID token");
+    if (!claims.emailVerified) throw new ApiError("invalid_credentials", "Google email is not verified");
+    const user = await signInWithGoogle(claims);
+    const session = await createSession(user.id, request.headers["user-agent"] ?? null);
+    return { user, token: session.token, expiresAt: session.expiresAt };
+  });
+
+  app.post("/auth/token/logout", async (request, reply) => {
+    const token = bearerToken(request);
+    if (token !== null) await destroySession(token);
+    return reply.code(204).send();
+  });
+
+  app.get("/auth/token/me", async (request) => {
+    const token = bearerToken(request);
+    if (token === null) throw new ApiError("unauthenticated");
+    const resolved = await resolveSession(token);
+    if (!resolved) throw new ApiError("unauthenticated");
+    return { user: resolved.user };
+  });
 
   app.get("/auth/providers", async () => ({ google: googleConfig() !== null }));
 

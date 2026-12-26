@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { Theme } from "../../shared/types";
 import {
   SESSION_COOKIE,
+  bearerToken,
   destroySession,
   formatClearSessionCookie,
   formatSessionSetCookie,
@@ -16,9 +17,7 @@ import { BatchUsersBody, EmailLookupBody, ThemeBody, USER_ID_PARAM } from "./sch
 
 export async function internalRoutes(app: FastifyInstance): Promise<void> {
   app.get("/internal/session", async (request) => {
-    const token =
-      (typeof request.headers["x-session-token"] === "string" ? request.headers["x-session-token"] : null) ??
-      parseCookie(request.headers.cookie, SESSION_COOKIE);
+    const token = bearerToken(request) ?? parseCookie(request.headers.cookie, SESSION_COOKIE);
     if (!token) throw new ApiError("unauthenticated");
     const resolved = await resolveSession(token);
     if (!resolved) throw new ApiError("unauthenticated");
@@ -30,9 +29,7 @@ export async function internalRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post("/internal/logout", async (request) => {
-    const token =
-      (typeof request.headers["x-session-token"] === "string" ? request.headers["x-session-token"] : null) ??
-      parseCookie(request.headers.cookie, SESSION_COOKIE);
+    const token = bearerToken(request) ?? parseCookie(request.headers.cookie, SESSION_COOKIE);
     if (token) await destroySession(token);
     return { setCookie: formatClearSessionCookie() };
   });

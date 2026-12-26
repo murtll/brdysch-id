@@ -143,19 +143,26 @@ async function verifySignature(parts: JwtParts): Promise<boolean> {
 }
 
 /** Validates Google's ID token (signature via JWKS + issuer/audience/nonce/expiry) and returns the profile. */
+export function googleAllowedClientIds(): string[] {
+  return [...config.google.allowedClientIds];
+}
+
 export async function verifyGoogleIdToken(
   token: string,
-  expected: { clientId: string; nonce: string },
+  expected: { clientId?: string; clientIds?: readonly string[]; nonce?: string | null },
 ): Promise<GoogleClaims | null> {
+  const allowedAudiences =
+    expected.clientIds ?? (expected.clientId !== undefined && expected.clientId !== "" ? [expected.clientId] : []);
+  if (allowedAudiences.length === 0) return null;
   const parts = decodeJwt(token);
   if (!parts) return null;
   const claims = parts.payload;
   const iss = claims["iss"];
   if (typeof iss !== "string" || !ISSUERS.has(iss)) return null;
-  if (claims["aud"] !== expected.clientId) return null;
+  if (typeof claims["aud"] !== "string" || !allowedAudiences.includes(claims["aud"])) return null;
   const exp = typeof claims["exp"] === "number" ? claims["exp"] : NaN;
   if (!Number.isFinite(exp) || exp * 1000 <= Date.now() - 60_000) return null;
-  if (claims["nonce"] !== expected.nonce) return null;
+  if (expected.nonce !== undefined && expected.nonce !== null && claims["nonce"] !== expected.nonce) return null;
   const sub = typeof claims["sub"] === "string" ? claims["sub"] : "";
   if (sub === "" || sub.length > 255) return null;
   if (!(await verifySignature(parts))) return null;
